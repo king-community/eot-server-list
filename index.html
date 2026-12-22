@@ -717,12 +717,12 @@ progress{width:100%;height:5px;accent-color:var(--mint)}
     <div id="popup-content"></div>
   </dialog>
   <div id="msg" role="status"></div>
-<script src="js/models.js"></script>
-<script src="js/config.js"></script>
-<script src="js/icons.js"></script>
-<script src="js/share.js"></script>
-<script src="js/map.js"></script>
-<script src="js/app.js"></script>
+<script src="js/invite.js"></script>
+<script src="js/card.js"></script>
+<script src="js/api.js"></script>
+<script src="js/clans.js"></script>
+<script src="js/roster.js"></script>
+<script src="js/globe.js"></script>
 <script>
 // js/art.js
 'use strict';
@@ -963,18 +963,15 @@ const modShips = {
   }
 };
 
-// js/models.js
+// js/invite.js
 'use strict';
 
-// Normalize public match feeds, match ship codes to pilots and recognize clan tags.
+// Shared by the directory and the lightweight Discord landing page.
+// A share code identifies a match. Only live public directory data supplies a destination.
+const tabs = ['Players', 'Ship Data', 'Clans'];
+const SOURCE_URL = 'https://starblast.io/simstatus.json';
+const MIRROR = 'https://starblast.dankdmitron.dev/api/';
 
-const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-})[c]);
 const regionOf = v => {
   const s = String(v ?? '').trim().toUpperCase();
   if(s.includes('AFRICA') || s==='AF') return 'AFRICA';
@@ -991,6 +988,139 @@ const modeOf = sys => {
   if (s === 'modding' || s === 'modded' || s.includes('mod')) return 'MODDED';
   return s.toUpperCase() || 'UNKNOWN';
 };
+
+function validHost(host) {
+  return /^([a-z0-9.-]+|\[[a-f0-9:]+\]):\d{1,5}$/i.test(host) && host.length < 254 && Number(host.split(':').at(-1)) > 0 && Number(host.split(':').at(-1)) <= 65535;
+}
+
+async function readJSON(url, ms = 7500, signal) {
+  const request = new AbortController();
+  const cancel = () => request.abort();
+  if (signal?.aborted) cancel();
+  signal?.addEventListener('abort', cancel, {
+    once: true
+  });
+  const timer = setTimeout(cancel, ms);
+  try {
+    const res = await fetch(url, {
+      signal: request.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      headers: {
+        Accept: 'application/json'
+      }
+    });
+    if (!res.ok) throw Error('HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+// Starblast expects a literal #GAME_ID@HOST:PORT fragment. Encoding ':' or '@'
+// prevents some versions of its client from recognising the server address.
+function directGameLink(id, address) {
+  const gameId = String(id ?? '').trim();
+  const host = String(address ?? '').trim();
+  // Simstatus uses numeric game IDs and standard host:port addresses.
+  if (!/^\d+$/.test(gameId)) return 'https://starblast.io/';
+  return /^([a-z0-9.-]+|\[[a-f0-9:]+\]):\d{1,5}$/i.test(host) ? `https://starblast.io/#${gameId}@${host}` : `https://starblast.io/#${gameId}`;
+}
+
+function publicSystems(data, enrich) {
+  if (!Array.isArray(data)) throw Error('Unexpected simstatus format');
+  const games = [],
+    seen = new Set();
+  for (const location of data) {
+    if (!location || !Array.isArray(location.systems)) continue;
+    const region = regionOf(location.location ?? location.region);
+    const address = String(location.address ?? '').trim();
+    if (!validHost(address)) continue;
+    for (const sys of location.systems) {
+      if (!sys || sys.id == null) continue;
+      if (sys.survival === true || sys.survival === 1 || sys.unlisted || sys.private) continue;
+      const mode = modeOf(sys);
+      if (!['TEAM', 'SURVIVAL', 'DEATHMATCH', 'INVASION', 'MODDED', 'CUSTOM'].includes(mode)) continue;
+      const id = String(sys.id);
+      if (!/^\d{1,10}$/.test(id)) continue;
+      const key = id + '@' + address;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const link = directGameLink(id, address);
+      const game = {
+        key,
+        id,
+        address,
+        region,
+        mode,
+        nameGenerated: sys.name == null,
+        open: ![false,0,'0','false','closed'].includes(sys.open),
+        elapsedSeconds: Number.isFinite(sys.time) && sys.time >= 0 ? sys.time :
+          Number.isFinite(sys.runtimeMS) && sys.runtimeMS >= 0 ? sys.runtimeMS / 1000 : null,
+        name: String(sys.name || 'Game ' + id).trim().slice(0, 90),
+        link,
+        mod_id: sys.mod_id
+      };
+      if (enrich) enrich(game, sys);
+      games.push(game);
+    }
+  }
+  return games;
+}
+
+function shareCode(game) {
+  // Distinguish simultaneous numeric IDs and reused names across addresses.
+  let code = 0;
+  for (const c of JSON.stringify([game.key,game.name,game.mode,game.region])) {
+    code = (Math.imul(code, 31) + c.codePointAt(0)) >>> 0;
+  }
+  return game.id + '-' + code.toString(36);
+}
+
+function makeInvite(game, tab, now) {
+  const suffix = ['p', 's', 'c'][tabs.indexOf(tab)] || 's';
+  return shareCode(game) + '-' + suffix + Math.floor(now / 60000).toString(36);
+}
+
+function readInvite(value) {
+  const parts = /^(\d{1,10}-[a-z0-9]{1,7})-([psc])([a-z0-9]{4,8})$/.exec(value);
+  if (!parts) return null;
+  const minute = parseInt(parts[3], 36);
+  return {code:parts[1], tab:tabs['psc'.indexOf(parts[2])], minute};
+}
+
+function inviteMatches(g, invite, now = Date.now()) {
+  if (shareCode(g) !== invite.code) return false;
+  // A match that began well after this link was shared is a different game.
+  const after = now / 60000 - invite.minute;
+  return after >= -10 && (g.elapsedSeconds == null ? after < 1440 : after <= 6 + g.elapsedSeconds / 60);
+}
+
+function resolveInvite(games, invite, now = Date.now()) {
+  if (!invite) return null;
+  const hits = games.filter(g => inviteMatches(g, invite, now));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function joinURL(game) {
+  if (!game?.open || !validHost(game.address) || !/^\d{1,10}$/.test(game.id)) return null;
+  if (game.key !== game.id + '@' + game.address) return null;
+  return directGameLink(game.id, game.address);
+}
+
+// js/models.js
+'use strict';
+
+// Normalize public match feeds, match ship codes to pilots and recognize clan tags.
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+})[c]);
 const SHIP_NAMES = {
   101: 'Fly',
   201: 'Delta-Fighter',
@@ -1172,60 +1302,14 @@ function packFromLiveMode(raw, game) {
 }
 
 function normalizeSystems(data) {
-  if (!Array.isArray(data)) throw Error('Unexpected simstatus format');
-  const games = [],
-    seen = new Set();
-  for (const location of data) {
-    if (!location || !Array.isArray(location.systems)) continue;
-    const region = regionOf(location.location ?? location.region);
-    const address = String(location.address ?? '').trim();
-    if (!validHost(address)) continue;
-    for (const sys of location.systems) {
-      if (!sys || sys.id == null) continue;
-      if (sys.survival === true || sys.survival === 1 || sys.unlisted || sys.private) continue;
-      const mode = modeOf(sys);
-      if (!['TEAM', 'SURVIVAL', 'DEATHMATCH', 'INVASION', 'MODDED', 'CUSTOM'].includes(mode)) continue;
-      const id = String(sys.id);
-      if (!/^\d{1,10}$/.test(id)) continue;
-      const key = id + '@' + address;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const link = directGameLink(id, address);
-      const records = rosterCollection(sys);
-      const playersCount = Number((typeof sys.players === 'object' ? undefined : sys.players) ?? sys.players_count ?? sys.playerCount ?? (records ? Object.keys(records).length : 0));
-      const game = {
-        key,
-        id,
-        address,
-        region,
-        mode,
-        nameGenerated: sys.name == null,
-        open: sys.open !== false,
-        elapsedSeconds: Number.isFinite(sys.time) && sys.time >= 0 ? sys.time :
-          Number.isFinite(sys.runtimeMS) && sys.runtimeMS >= 0 ? sys.runtimeMS / 1000 : null,
-        name: String(sys.name || 'Game ' + id).trim().slice(0, 90),
-        players: Number.isFinite(playersCount) ? Math.max(0, playersCount) : 0,
-        link,
-        mod_id: sys.mod_id,
-        shipPack: guessShipPack(sys.mod_id, mode),
-        playerDetails: []
-      };
-      game.shipPack = packFromLiveMode(sys, game);
-      game.playerDetails = fromStatus(sys, game);
-      games.push(game);
-    }
-  }
-  return games;
-}
-// Starblast expects a literal #GAME_ID@HOST:PORT fragment. Encoding ':' or '@'
-
-// prevents some versions of its client from recognising the server address.
-function directGameLink(id, address) {
-  const gameId = String(id ?? '').trim();
-  const host = String(address ?? '').trim();
-  // Simstatus uses numeric game IDs and standard host:port addresses.
-  if (!/^\d+$/.test(gameId)) return 'https://starblast.io/';
-  return /^([a-z0-9.-]+|\[[a-f0-9:]+\]):\d{1,5}$/i.test(host) ? `https://starblast.io/#${gameId}@${host}` : `https://starblast.io/#${gameId}`;
+  return publicSystems(data, (game, sys) => {
+    const records = rosterCollection(sys);
+    const playersCount = Number((typeof sys.players === 'object' ? undefined : sys.players) ?? sys.players_count ?? sys.playerCount ?? (records ? Object.keys(records).length : 0));
+    game.players = Number.isFinite(playersCount) ? Math.max(0, playersCount) : 0;
+    game.shipPack = guessShipPack(sys.mod_id, game.mode);
+    game.shipPack = packFromLiveMode(sys, game);
+    game.playerDetails = fromStatus(sys, game);
+  });
 }
 
 function rosterCollection(raw) {
@@ -1858,34 +1942,6 @@ const sortedTags = [...localTags.map(x => ({
 
 // Shared by the site and the public preview function. Only aggregate counts
 // and clan labels are drawn. The scoreboard clipboard never enters this path.
-function shareCode(game) {
-  // Distinguish simultaneous numeric IDs and reused names across addresses.
-  let code = 0;
-  for (const c of JSON.stringify([game.key,game.name,game.mode,game.region])) {
-    code = (Math.imul(code, 31) + c.codePointAt(0)) >>> 0;
-  }
-  return game.id + '-' + code.toString(36);
-}
-
-function makeInvite(game, tab, now) {
-  const suffix = ['p', 's', 'c'][tabs.indexOf(tab)] || 's';
-  return shareCode(game) + '-' + suffix + Math.floor(now / 60000).toString(36);
-}
-
-function readInvite(value) {
-  const parts = /^(\d{1,10}-[a-z0-9]{1,7})-([psc])([a-z0-9]{4,8})$/.exec(value);
-  if (!parts) return null;
-  const minute = parseInt(parts[3], 36);
-  return {code:parts[1], tab:tabs['psc'.indexOf(parts[2])], minute};
-}
-
-function inviteMatches(g, invite, now = Date.now()) {
-  if (shareCode(g) !== invite.code) return false;
-  // A match that began well after this link was shared is a different game.
-  const after = now / 60000 - invite.minute;
-  return after >= -10 && (g.elapsedSeconds == null ? after < 1440 : after <= 6 + g.elapsedSeconds / 60);
-}
-
 const cleanCardText = (s, max) => [...String(s ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, '').trim()].slice(0,max).join('');
 const westSide = region => ['US','BRAZIL'].includes(region);
 
@@ -2105,8 +2161,7 @@ function parseSnapshot(invite, encoded) {
 // Regions, game modes, saved favorites and the initial match from the share link.
 
 const regions = ['All', 'EU', 'US', 'ASIA', 'BRAZIL', 'AFRICA'],
-  modes = ['All modes', 'TEAM', 'SURVIVAL', 'DEATHMATCH', 'INVASION', 'MODDED'],
-  tabs = ['Players', 'Ship Data', 'Clans'];
+  modes = ['All modes', 'TEAM', 'SURVIVAL', 'DEATHMATCH', 'INVASION', 'MODDED'];
 const regionLabel = {
   All: 'All regions',
   AFRICA: 'Africa',
@@ -2134,7 +2189,7 @@ function route() {
     params = new URLSearchParams(location.search);
   const get = k => hash.get(k) || params.get(k) || '';
   const invite = readInvite(get('invite'));
-  if (invite) return {key:invite.code, invite, tab:invite.tab};
+  if (invite) return {key:invite.code, invite, tab:invite.tab, join:get('view')!=='list'};
   const key = get('match');
   return {
     key,
@@ -2166,8 +2221,6 @@ const state = typeof document === "undefined" ? null : {
 // Load the public match directory and fetch the selected roster, with fallbacks.
 
 // Public read-only feeds. Optional HTTPS API base may serve /api/servers and /api/roster/{id@host}.
-const SOURCE_URL = 'https://starblast.io/simstatus.json';
-const MIRROR = 'https://starblast.dankdmitron.dev/api/';
 const PIXEL = 'https://api.pixelmelt.dev/games';
 
 function customAPI() {
@@ -2179,35 +2232,6 @@ function customAPI() {
 }
 const custom = customAPI();
 
-function validHost(host) {
-  return /^([a-z0-9.-]+|\[[a-f0-9:]+\]):\d{1,5}$/i.test(host) && host.length < 254 && Number(host.split(':').at(-1)) <= 65535;
-}
-
-async function readJSON(url, ms = 7500, signal) {
-  const request = new AbortController();
-  const cancel = () => request.abort();
-  if (signal?.aborted) cancel();
-  signal?.addEventListener('abort', cancel, {
-    once: true
-  });
-  const timer = setTimeout(cancel, ms);
-  try {
-    const res = await fetch(url, {
-      signal: request.signal,
-      cache: 'no-store',
-      credentials: 'omit',
-      referrerPolicy: 'no-referrer',
-      headers: {
-        Accept: 'application/json'
-      }
-    });
-    if (!res.ok) throw Error('HTTP ' + res.status);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', cancel);
-  }
-}
 let pixelCache = null,
   pixelPending = null;
 
@@ -2415,7 +2439,8 @@ function clanFor(p) {
 'use strict';
 
 // The public app and portable HTML use the verified match-card service.
-// If it is unreachable, share the working static directory invite.
+// Only advertise instant joining when the remote Worker supports it.
+const discordHint = 'Paste this link in Discord. It opens the shared match in Starblast if it is still open.';
 const sbDirectory = 'https://king-community.github.io/eot-server-list/';
 const serviceSetting = document.querySelector('meta[name="sb-share-origin"]')?.content.trim();
 let previewService = serviceSetting === 'self' && location.protocol === 'https:' ? location.origin : '';
@@ -2433,7 +2458,7 @@ async function verifyService() {
         credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',redirect:'error',signal:controller.signal
       });
       const info=r.ok && await r.json();
-      previewService=info?.service==='sb-match-card' && info?.format===1 ? remote.origin : '';
+      previewService=info?.service==='sb-match-card' && info?.format===1 && info.directJoin===true ? remote.origin : '';
     } catch { previewService=''; }
     finally {
       clearTimeout(timer);
@@ -2445,7 +2470,12 @@ async function verifyService() {
 
 function shareURL(game, tab, now, summary, base) {
   const invite=makeInvite(game,tab,now);
-  if (!base) return sbDirectory+'#invite='+invite;
+  if (!base) {
+    // The updated GitHub build can verify the invite itself. On a preview
+    // host without a compatible Worker, use the game's normal join link.
+    if (location.href.startsWith(sbDirectory)) return sbDirectory+'#invite='+invite;
+    return joinURL(game) || sbDirectory+'#invite='+invite+'&view=list';
+  }
   const snapshot=document.querySelector('meta[name="sb-share-format"]')?.content==='snapshot';
   return base+'/m/'+invite+(snapshot ? '/'+snapshotPath(summary) : '');
 }
@@ -2538,10 +2568,10 @@ function refreshShareCard(g) {
   if (!job.blob || job.lastHost!==job.service) $('linkfield').value = urlForMatch;
   job.lastHost=job.service;
   const description = cardDescription(d);
-  const fingerprint = JSON.stringify(d);
+  const fingerprint = JSON.stringify([job.service,d]);
   if (job.preview === fingerprint) return;
   job.preview = fingerprint;
-  const current = () => sharing === job && job.preview === fingerprint && $('shareArt');
+  const current = () => sharing === job && job.preview === fingerprint && job.lastHost === job.service && $('shareArt');
   cardPNG(d).then(async blob=>{
     if (!current()) return;
     const url = URL.createObjectURL(blob);
@@ -2579,8 +2609,8 @@ function openShare(g) {
   releaseShare();
   const rich = !!previewService;
   const linkAction = rich ? 'Copy Discord link' : 'Copy link';
-  const hint = rich ? 'Paste the link in Discord for a preview, or copy the exact card as an image.' :
-    'Copy the full card, then paste it in Discord. Copy the link separately to make the match clickable.';
+  const hint = rich ? discordHint :
+    'Copy the match link to join from Discord. You can also paste the card separately.';
   const job = sharing = {key:identity(g), hint, service:previewService};
   modal('Share match',
     '<div class="shareCard"><div id="shareWait" role="status">Preparing match card…</div>' +
@@ -2610,7 +2640,7 @@ function openShare(g) {
     link.innerHTML=icon('link')+link.title;
     card.className='border';
     card.innerHTML=icon('picture')+'Copy card';
-    $('shareHint').textContent='Paste the link in Discord for a preview, or copy the exact card as an image.';
+    $('shareHint').textContent=discordHint;
     refreshShareCard(g);
   });
 }
@@ -3646,10 +3676,20 @@ function acceptDirectory(games,source) {
   const route=state.pending;
   state.pending=null;
   if(route?.key) {
-    const found=games.filter(g=>route.invite ? inviteMatches(g,route.invite) : (g.key===route.key||g.id===route.key)&&
-      (!route.region||route.region===g.region)&&(!route.name||route.name===g.name));
-    if(found.length===1){
-      routed=found[0];
+    if(route.invite) {
+      routed=resolveInvite(games,route.invite);
+    } else {
+      const hits=games.filter(g=>(g.key===route.key||g.id===route.key)&&
+        (!route.region||route.region===g.region)&&(!route.name||route.name===g.name));
+      if(hits.length===1) routed=hits[0];
+    }
+    if(routed){
+      if(route.join && route.invite) {
+        const url=joinURL(routed);
+        if(url) {
+          try { location.replace(url); } catch { say('Select Join game to open this match.'); }
+        } else say('This match is closed to new players.');
+      }
       changeView('list');
       resetFilters();
       state.region=routed.region;
@@ -3674,6 +3714,11 @@ async function update() {
     const {games,source}=await directory();
     acceptDirectory(games,source);
   }catch(err){
+    // A later background update must never unexpectedly launch a game.
+    if(state.pending?.join){
+      state.pending.join=false;
+      say('Could not check this match. Retry and select Join game.');
+    }
     state.connected=false;
     dirBusy=false;
     $('status').textContent=state.games.length?'Stale':'Offline';
